@@ -127,27 +127,49 @@ class TestGPTModel:
         assert logits.shape[2] == self.gpt_model.vocab_size
 
     @pytest.mark.internal
-    def test_output_processor_forward(self):
-        config: TransformerConfig = self.gpt_model.config
-        sequence_length = self.gpt_model.max_sequence_length
+    @pytest.mark.parametrize("share_embeddings_and_output_weights", [True, False])
+    def test_output_processor_forward(self, share_embeddings_and_output_weights):
+        if share_embeddings_and_output_weights:
+            transformer_config = TransformerConfig(
+                num_layers=2,
+                hidden_size=12,
+                num_attention_heads=4,
+                use_cpu_initialization=True,
+                embedding_init_method_std=1.0,
+            )
+            gpt_model = GPTModel(
+                config=transformer_config,
+                transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
+                vocab_size=100,
+                max_sequence_length=4,
+                share_embeddings_and_output_weights=True,
+            )
+        else:
+            gpt_model = self.gpt_model
+
+        config: TransformerConfig = gpt_model.config
+        sequence_length = gpt_model.max_sequence_length
         micro_batch_size = 2
 
-        self.gpt_model.cuda()
-        self.gpt_model.eval()
+        gpt_model.cuda()
+        gpt_model.eval()
 
         data = list(range(sequence_length))
         input_ids = torch.tensor(data, dtype=torch.int64).repeat((micro_batch_size, 1)).cuda()
-        labels = (input_ids + 1) % self.gpt_model.vocab_size
+        labels = (input_ids + 1) % gpt_model.vocab_size
         position_ids = torch.tensor(data, dtype=torch.int64).repeat((micro_batch_size, 1)).cuda()
         attention_mask = torch.ones(
             (micro_batch_size, 1, sequence_length, sequence_length), dtype=bool
         ).cuda()
 
         context = {"selected_token_positions": torch.tensor([0, 2], device="cuda")}
+        created = {}
         seen = {}
 
-        def output_processor(**kwargs):
+        def output_processor(*, context, **kwargs):
             seen.update(kwargs)
+            seen["context"] = context
+            assert "output_processor_context" not in kwargs
             logits, _ = kwargs["output_layer"](
                 kwargs["hidden_states"],
                 weight=kwargs["output_weight"],
@@ -158,16 +180,21 @@ class TestGPTModel:
                 dim=-1, index=kwargs["labels"].unsqueeze(-1)
             )
             token_logprobs = token_logprobs.squeeze(-1)
-            return token_logprobs.index_select(1, kwargs["context"]["selected_token_positions"])
+            result = {
+                "payload": token_logprobs.index_select(1, context["selected_token_positions"]),
+                "tag": "structured",
+            }
+            created["result"] = result
+            return result
 
         with torch.no_grad():
-            logits = self.gpt_model.forward(
+            logits = gpt_model.forward(
                 input_ids=input_ids, position_ids=position_ids, attention_mask=attention_mask
             ).float()
             expected = F.log_softmax(logits, dim=-1).gather(dim=-1, index=labels.unsqueeze(-1))
             expected = expected.squeeze(-1).index_select(1, context["selected_token_positions"])
 
-            output = self.gpt_model.forward(
+            output = gpt_model.forward(
                 input_ids=input_ids,
                 position_ids=position_ids,
                 attention_mask=attention_mask,
@@ -176,15 +203,22 @@ class TestGPTModel:
                 output_processor_context=context,
             )
 
-        assert torch.allclose(output, expected)
+        assert output is created["result"]
+        assert isinstance(output, dict)
+        assert torch.allclose(output["payload"], expected)
+        assert output["tag"] == "structured"
         assert seen["context"] is context
-        assert seen["output_layer"] is self.gpt_model.output_layer
-        assert seen["output_weight"] is None
+        assert seen["output_layer"] is gpt_model.output_layer
+        if share_embeddings_and_output_weights:
+            assert seen["output_weight"] is gpt_model.shared_embedding_or_output_weight()
+        else:
+            assert seen["output_weight"] is None
+            assert seen["output_layer"].weight is not None
         assert seen["labels"] is labels
         assert seen["runtime_gather_output"] is None
         assert seen["config"] is config
-        assert seen["compute_language_model_loss"].__self__ is self.gpt_model
-        assert seen["scale_logits"].__self__ is self.gpt_model
+        assert seen["compute_language_model_loss"].__self__ is gpt_model
+        assert seen["scale_logits"].__self__ is gpt_model
 
     @pytest.mark.internal
     def test_build_schedule_plan_threads_output_processor(self):
