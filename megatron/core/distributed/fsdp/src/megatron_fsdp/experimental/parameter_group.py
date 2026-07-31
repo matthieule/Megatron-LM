@@ -24,7 +24,7 @@ from torch.distributed import DeviceMesh
 
 from ..mixed_precision import MixedPrecisionPolicy
 from .dbuffer import DBuffer
-from .placement import Flat, Partial, Placements, Replicate, changed_mesh_axis
+from .placement import Partial, Placements, Replicate, changed_mesh_axis
 
 _CONTAINING_PARAMETER_GROUP_ATTR = "_mfsdp_parameter_group"
 
@@ -44,7 +44,6 @@ class FsdpParameterGroup:
     mesh: DeviceMesh
     dtype: torch.dtype
     requires_grad: bool
-    is_first_microbatch: bool
     main_weight: DBuffer
     model_weight: DBuffer
     main_grad: DBuffer | None
@@ -86,7 +85,6 @@ class FsdpParameterGroup:
         first_parameter = next(iter(parameters.values()))
         self.dtype = first_parameter.dtype
         self.requires_grad = first_parameter.requires_grad
-        self.is_first_microbatch = True
         for name, parameter in parameters.items():
             if parameter.dtype != self.dtype:
                 raise ValueError(
@@ -136,11 +134,6 @@ class FsdpParameterGroup:
         self.main_grad = None
         if self.requires_grad:
             grad_dtype = mixed_precision_policy.main_grads_dtype or self.dtype
-            # Keep main_grad persistent for the initial implementation. For micro-batch
-            # size 1, this allocation could be delayed until post_backward and then
-            # eagerly deallocated right after optimizer.step(), avoiding main_grad
-            # storage during forward. That requires a separate lifetime contract with
-            # the optimizer, so this version keeps the simpler persistent buffer.
             self.main_grad = DBuffer(
                 mesh=self.mesh,
                 placements=main_grad_placements,
@@ -150,11 +143,13 @@ class FsdpParameterGroup:
                 # context initialization, so allocate storage only then.
                 device="meta",
             )
-            self.main_grad.local_buffer.zero_()
             assert self.main_grad.layout == self.main_weight.layout, (
                 "main_grad is built from main_weight tensor shapes on the same mesh, "
                 "and DBuffer layouts are deterministic from those shapes and mesh size."
             )
+            # main_grad rests here (DP-outer-Partial for HSDP) between microbatches and
+            # is finalized to main_weight's placements after the last microbatch.
+            self._accumulation_placements = main_grad_placements
         sharded_parameters: list[nn.Parameter] = []
         unsharded_parameters: list[nn.Parameter] = []
         main_grad_dtype = self.main_grad.dtype if self.main_grad is not None else None
@@ -252,11 +247,8 @@ class FsdpParameterGroup:
 
     def allocate_partial_grad_buffer(self) -> DBuffer:
         """Allocate the unreduced reduce-scatter input buffer."""
-        assert self.main_grad is not None
+        assert self.requires_grad
 
-        # NCCL symmetric-memory reduce-scatter only selects the symmetric kernel for SUM today.
-        # Preserve AVG semantics by reducing SUM and scaling the output below.
-        partial_op = dist.ReduceOp.AVG if self._symm_mem_pool is None else dist.ReduceOp.SUM
         grads: list[torch.Tensor] = []
         for name, parameter in zip(self.parameter_names, self.unsharded_parameters, strict=True):
             if parameter.grad is None:
@@ -265,7 +257,7 @@ class FsdpParameterGroup:
         with self._symmetric_memory_context():
             return DBuffer(
                 mesh=self.mesh,
-                placements=[Partial(partial_op)] * self.mesh.ndim,
+                placements=[Partial(dist.ReduceOp.AVG)] * self.mesh.ndim,
                 tensor_shapes=tuple(grad.shape for grad in grads),
                 dtype=grads[0].dtype,
                 device=grads[0].device,
@@ -283,58 +275,63 @@ class FsdpParameterGroup:
     ) -> None:
         """Reduce a packed partial gradient buffer into sharded parameter gradients.
 
-        main_grad remains in the gradient placements across optimizer steps. The
-        last microbatch produces a separate optimizer gradient when its placements
-        differ from main_grad.
+        For HSDP main_grad rests DP-outer-Partial (Partial where main_weight is
+        Replicate) between microbatches, accumulating each backward through the
+        standard zero_grad contract; the last microbatch reduces the DP-outer axes,
+        finalizing main_grad to main_weight's placements so ``.grad`` is the fully
+        reduced gradient before ``optimizer.step()``. With every axis Flat (plain
+        DP) main_grad already rests finalized.
         """
         assert self.main_grad is not None
 
+        def has_grad(parameters: tuple[nn.Parameter, ...]) -> bool:
+            has_any_grad = False
+            has_any_missing_grad = False
+            for parameter in parameters:
+                if parameter.grad is None:
+                    has_any_missing_grad = True
+                else:
+                    has_any_grad = True
+            if has_any_grad and has_any_missing_grad:
+                raise RuntimeError("FSDP sharded gradients must be either all set or all None.")
+            return has_any_grad
+
+        # zero_grad(set_to_none=True) clears sharded parameter grads, so this
+        # backward can reduce directly into main_grad. zero_grad(set_to_none=False)
+        # leaves sharded grads installed, so this backward accumulates into main_grad.
+        has_sharded_grads = has_grad(self.sharded_parameters)
+
+        # A non-accumulation main_grad means the previous step finalized it; this
+        # only happens on the first microbatch. Redistribute it back to the
+        # DP-outer-Partial accumulation placement -- a metadata relabel for HSDP,
+        # and a fresh reduce-scattered buffer for HFSDP in the future.
+        if self.main_grad.placements != self._accumulation_placements:
+            self.main_grad = self.main_grad.redistribute(self._accumulation_placements)
+
+        can_reduce_into_main_grad = (
+            not has_sharded_grads and partial_grad.dtype == self.main_grad.dtype
+        )
         reduce_axis = changed_mesh_axis(partial_grad.placements, self.main_grad.placements)
         if reduce_axis is None:
-            assert isinstance(self.main_grad.placements[-1], Partial), (
-                "The last placement must be Partial"
-            )
-            if self.is_first_microbatch:
-                self.main_grad.local_buffer.copy_(partial_grad.local_buffer)
-            else:
-                self.main_grad.local_buffer.add_(partial_grad.local_buffer)
+            raise RuntimeError("FSDP gradient reduction requires a changed placement axis.")
+        if can_reduce_into_main_grad:
+            partial_grad.redistribute(self.main_grad.placements, out=self.main_grad)
         else:
-            can_reduce_into_main_grad = (
-                self.is_first_microbatch and partial_grad.dtype == self.main_grad.dtype
-            )
-            partial_reduce_op = partial_grad.placements[reduce_axis].reduce_op
-            grad_divisor = self.mesh.size(reduce_axis) if partial_reduce_op == dist.ReduceOp.SUM else 1
-            if self._symm_mem_pool is not None:
-                partial_grad.rendezvous(reduce_axis)
-            if can_reduce_into_main_grad:
-                partial_grad.redistribute(self.main_grad.placements, out=self.main_grad)
-                if grad_divisor != 1:
-                    self.main_grad.local_buffer.div_(grad_divisor)
+            reduced_grad = partial_grad.redistribute(self.main_grad.placements)
+            if has_sharded_grads:
+                self.main_grad.local_buffer.add_(reduced_grad.local_buffer)
             else:
-                reduced_grad = partial_grad.redistribute(self.main_grad.placements)
-                if grad_divisor != 1:
-                    reduced_grad.local_buffer.div_(grad_divisor)
-                if self.is_first_microbatch:
-                    self.main_grad.local_buffer.copy_(reduced_grad.local_buffer)
-                else:
-                    self.main_grad.local_buffer.add_(reduced_grad.local_buffer)
+                self.main_grad.local_buffer.copy_(reduced_grad.local_buffer)
 
-        optimizer_grad = self.main_grad
         if is_last_microbatch:
-            optimizer_grad = self.main_grad.redistribute(self.main_weight.placements)
-            if optimizer_grad is not self.main_grad:
-                self.main_grad.local_buffer.zero_()
+            # Finalize the deferred DP-outer reduction (all-reduce for HSDP,
+            # reduce-scatter for HFSDP) before binding the sharded parameter grads.
+            self.main_grad = self.main_grad.redistribute(self.main_weight.placements)
 
-        # Install the accumulation grad between microbatches and the finalized grad
-        # for optimizer.step() after the last microbatch.
+        # Make each sharded parameter's .grad consistent with the final main_grad.
         for index, sharded_parameter in enumerate(self.sharded_parameters):
-            sharded_parameter.grad = optimizer_grad.get_dtensor(index)
+            sharded_parameter.grad = self.main_grad.get_dtensor(index)
 
-        if is_last_microbatch:
-            # Reset for the first microbatch of the next accumulation cycle.
-            self.is_first_microbatch = True
-        else:
-            self.is_first_microbatch = False
 
 def _get_parameter_owner(module: nn.Module, name: str) -> tuple[nn.Module, str]:
     """Resolve a root-module-relative parameter FQN to its direct owner."""
