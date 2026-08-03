@@ -302,26 +302,35 @@ class FsdpParameterGroup:
         has_sharded_grads = has_grad(self.sharded_parameters)
 
         # A non-accumulation main_grad means the previous step finalized it; this
-        # only happens on the first microbatch. Redistribute it back to the
-        # DP-outer-Partial accumulation placement -- a metadata relabel for HSDP,
-        # and a fresh reduce-scattered buffer for HFSDP in the future.
+        # only happens on the first microbatch. Start with fresh accumulation storage
+        # rather than trying to redistribute a Flat optimizer shard back to Partial.
         if self.main_grad.placements != self._accumulation_placements:
-            self.main_grad = self.main_grad.redistribute(self._accumulation_placements)
+            self.main_grad = DBuffer(
+                mesh=self.mesh,
+                placements=self._accumulation_placements,
+                tensor_shapes=self.main_weight.layout.tensor_shapes,
+                dtype=self.main_grad.dtype,
+                device=self.main_weight.device,
+            )
+            has_sharded_grads = False
 
-        can_reduce_into_main_grad = (
-            not has_sharded_grads and partial_grad.dtype == self.main_grad.dtype
-        )
-        reduce_axis = changed_mesh_axis(partial_grad.placements, self.main_grad.placements)
-        if reduce_axis is None:
-            raise RuntimeError("FSDP gradient reduction requires a changed placement axis.")
-        if can_reduce_into_main_grad:
-            partial_grad.redistribute(self.main_grad.placements, out=self.main_grad)
-        else:
-            reduced_grad = partial_grad.redistribute(self.main_grad.placements)
-            if has_sharded_grads:
-                self.main_grad.local_buffer.add_(reduced_grad.local_buffer)
+        # Without an installed gradient, main_grad can be overwritten directly.
+        if not has_sharded_grads:
+            if partial_grad.dtype == self.main_grad.dtype:
+                # Write directly into main_grad without an intermediate buffer.
+                partial_grad.redistribute(self.main_grad.placements, out=self.main_grad)
             else:
+                # Materialize separately, then copy to convert to main_grad's dtype.
+                # No-shard/ZeRO-1 remains Partial with no communication;
+                # ZeRO-2/3 changes Partial to Flat with reduce-scatter.
+                reduced_grad = partial_grad.redistribute(self.main_grad.placements)
                 self.main_grad.local_buffer.copy_(reduced_grad.local_buffer)
+        else:
+            # Preserve installed-gradient semantics by accumulating the reduced result.
+            # No-shard/ZeRO-1 remains Partial with no communication;
+            # ZeRO-2/3 changes Partial to Flat with reduce-scatter.
+            reduced_grad = partial_grad.redistribute(self.main_grad.placements)
+            self.main_grad.local_buffer.add_(reduced_grad.local_buffer)
 
         if is_last_microbatch:
             # Finalize the deferred DP-outer reduction (all-reduce for HSDP,
